@@ -10,6 +10,8 @@ are run alone (Name.eas, and yul/Name.yul for the Yul) and the other tests:
     .venv/bin/python ref/fndsa_vectors.py --fuzz 5000
     python3 units/test_fndsa.py                     # the stages of FN-DSA alone, at their bounds
     .venv/bin/python units/test_slhdsa_acvp.py      # every ACVP case of the two sets
+    python3 -B units/test_slhdsa_corpus.py          # pinned SHA2-128s corpus, with evm or Foundry
+    forge clean && halmos --contract SLHDSA128sFormalTest  # the runtimes' guards, and the layout and call bounds on a model of the source
     .venv/bin/python units/fuzz_slhdsa.py
     .venv/bin/python units/fuzz_shrincs.py          # SHRINCS against the BIP's implementation and ref/shrincs.py
     python3 units/slhdsa_comments.py                # the stack comments geas does not follow alone
