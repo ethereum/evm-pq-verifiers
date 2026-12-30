@@ -6,7 +6,7 @@
     src/SCHEME/yul/lib/*.yul      what several include
     units/Name.eas                a part run alone, in geas; units/yul/Name.yul in Yul
 
-SCHEME is mldsa, fndsa, slhdsa, shrincs or p521, and keccak for the permutation, which two schemes use. ML-DSA has a
+SCHEME is mldsa, fndsa, slhdsa, shrincs, leansphincs or p521, and keccak for the permutation. ML-DSA has a
 folder for each parameter set, with its own geas/ and yul/: src/mldsa/44/geas/MLDSA44K.eas, src/mldsa/87/yul/MLDSA87J2.yul.
 What the three sets share is beside them, in src/mldsa/geas/ and src/mldsa/yul/: the kernels MLDSAForward and
 MLDSAForward2, and lib/.
@@ -20,8 +20,8 @@ import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PREFIXES = (("MLDSA", "mldsa"), ("FNDSA", "fndsa"), ("SLHDSA", "slhdsa"), ("SLHChain", "slhdsa"), ("Sha512", "slhdsa"), ("SHRINCS", "shrincs"),
-            ("P521", "p521"), ("Keccak", "keccak"))
-SCHEMES = ("mldsa", "fndsa", "slhdsa", "shrincs", "p521", "keccak")
+            ("LeanSPHINCS", "leansphincs"), ("P521", "p521"), ("Keccak", "keccak"))
+SCHEMES = ("mldsa", "fndsa", "slhdsa", "shrincs", "leansphincs", "p521", "keccak")
 LEVELS = ("MLDSA44", "MLDSA65", "MLDSA87")
 
 

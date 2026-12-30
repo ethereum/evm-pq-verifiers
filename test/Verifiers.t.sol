@@ -27,7 +27,7 @@ contract VerifiersTest {
     function hexFile(string memory name) internal pure returns (string memory) {
         bytes memory n = bytes(name);
         string memory scheme = starts(n, "MLDSA") ? "mldsa" : starts(n, "FNDSA") ? "fndsa" : starts(n, "SLHDSA") ? "slhdsa"
-            : starts(n, "SHRINCS") ? "shrincs" : starts(n, "P521") ? "p521" : "keccak";
+            : starts(n, "SHRINCS") ? "shrincs" : starts(n, "LeanSPHINCS") ? "leansphincs" : starts(n, "P521") ? "p521" : "keccak";
         string memory level = starts(n, "MLDSA44") ? "44/" : starts(n, "MLDSA65") ? "65/" : starts(n, "MLDSA87") ? "87/" : "";
         return string.concat("src/", scheme, "/", level, "geas/", name, ".hex");
     }
@@ -38,11 +38,11 @@ contract VerifiersTest {
         return true;
     }
 
-    /// SLHDSA128s and MLDSA65 refuse value, which they could never give back: on an input that they answer 1, the
+    /// SLHDSA128s, LeanSPHINCS160 and MLDSA65 refuse value: on an input that they answer 1, the
     /// same call with 1 wei must revert with the word 0, and the wei must not stay there.
     function refusesValue(string memory name, address verifier, bytes memory input) internal {
         bytes32 h = keccak256(bytes(name));
-        if (h != keccak256("SLHDSA128s") && h != keccak256("MLDSA65")) return;
+        if (h != keccak256("SLHDSA128s") && h != keccak256("LeanSPHINCS160") && h != keccak256("MLDSA65")) return;
         (bool ok, bytes memory out) = verifier.call{value: 1}(input);
         require(!ok && out.length == 32 && uint256(bytes32(out)) == 0 && verifier.balance == 0, string.concat(name, ": value is not refused"));
         (ok, out) = verifier.call(input);
@@ -665,4 +665,5 @@ contract VerifiersTest {
     function test_SLHDSA128sI() public { check("SLHDSA128sI"); }
     function test_SLHDSA192s() public { check("SLHDSA192s"); }
     function test_SHRINCS() public { check("SHRINCS"); }
+    function test_LeanSPHINCS160() public { check("LeanSPHINCS160"); }
 }

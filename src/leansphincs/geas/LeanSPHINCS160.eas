@@ -1,0 +1,479 @@
+;;; SPDX-License-Identifier: MIT
+;;; leanSPHINCS-160 (ethereum/lean-sphincs, evm/sphincs.py), in geas (github.com/fjl/geas).
+;;;
+;;; The input is pk || sig || msg: P and the root (20 bytes each), the signature (6,772 bytes) and the message,
+;;; which is the rest, even if empty. A valid signature returns the word 1. A bad signature, a short input or a
+;;; call with value reverts with the word 0.
+;;;
+;;; Every hash but H_msg takes P, a 22-byte address and a payload, and keeps the first 20 bytes of Keccak-256.
+;;; Memory, after H_msg:
+;;;
+;;;     0    P, address, then at LEFT the value of a chain, a FORS secret, a pair of children or a node and counter
+;;;     T    P, address, then at TP the 17 FORS roots or the 40 ends of a one-time key
+;;;
+;;; A word stored at ADRS includes the last ten bytes of P. A hash value on the stack keeps all 32 bytes: the
+;;; last 12 are past what is hashed or are overwritten by the next store. Stacks are written top first.
+
+#pragma target "cancun"
+
+#define N = 20
+#define K = 17
+#define A = 10
+#define CHAINS = 40
+#define SUM = 375
+#define FORS = 3 * N
+#define OPENING = (A + 1) * N
+#define HT = FORS + K*OPENING
+#define WOTS = 4 + CHAINS*N
+#define HEAD = HT + 3*WOTS + 30*N
+
+#define LEFT = N + 22
+#define RIGHT = LEFT + N
+#define ADRS = LEFT - 32
+#define T = 96
+#define TP = T + LEFT
+#define TYPE = 96
+#define EVERY8 = ((1 << 160) - 1) / 255
+#define EVERY16 = ((1 << 160) - 1) / 65535
+
+;;; The chain enters at its digit and falls through to the end. Step 15 is just the way back. Each step is
+;;; 13 bytes, including step 0 (push1). The two offsets below have geas check the entry calculation.
+#define LADDER = 4
+#define RUNG = 13
+
+#define %Step(j) {               ; [value, back]
+    jumpdest                     ; [value, back]
+    push LEFT                    ; [LEFT, value, back]
+    mstore                       ; [back]
+    push1 $j                     ; [j, back]
+    push LEFT - 1                ; [step byte, j, back]
+    mstore8                      ; [back]
+    push RIGHT                   ; [62, back]
+    push 0                       ; [0, 62, back]
+    keccak256                    ; [value, back]
+}
+
+;;; q points to the first value. The low twenty bytes of even and odd are the even and odd chains' entries
+;;; in the ladder. A chain takes its entry by BYTE and exchanges the two words for the next chain.
+#define %Chain(i) {              ; [entries, other, q]
+    push $i                      ; [i, entries, other, q]
+    push LEFT - 5                ; [chain byte, i, entries, other, q]
+    mstore8                      ; [entries, other, q]
+    push @back                   ; [back, entries, other, q]
+    dup4                         ; [q, back, entries, other, q]
+    push $i * N                  ; [offset, q, back, entries, other, q]
+    add                          ; [at, back, entries, other, q]
+    calldataload                 ; [value, back, entries, other, q]
+    dup3                         ; [entries, value, back, entries, other, q]
+    push 12 + $i/2               ; [which, entries, value, back, entries, other, q]
+    byte                         ; [entry, value, back, entries, other, q]
+    jump                         ; [value, back, entries, other, q]
+back:                            ; [end, entries, other, q]
+    push TP + $i*N               ; [out, end, entries, other, q]
+    mstore                       ; [entries, other, q]
+    swap1                        ; [other, entries, q]
+}
+
+;;; Sum adjacent nibbles (at most 30 per byte), then adjacent bytes (at most 60 per pair). Since 2^16 is
+;;; 1 modulo 65535 and the whole sum is at most 600, the remainder is the sum.
+#define %CheckSum {              ; [even, odd]
+    push 65535                   ; [modulus, even, odd]
+    dup2                         ; [even, modulus, even, odd]
+    dup4                         ; [odd, even, modulus, even, odd]
+    add                          ; [pairs, modulus, even, odd]
+    dup1                         ; [pairs, pairs, modulus, even, odd]
+    push 8                       ; [8, pairs, pairs, modulus, even, odd]
+    shr                          ; [shifted, pairs, modulus, even, odd]
+    push 255 * EVERY16           ; [mask, shifted, pairs, modulus, even, odd]
+    and                          ; [high, pairs, modulus, even, odd]
+    swap1                        ; [pairs, high, modulus, even, odd]
+    push 255 * EVERY16           ; [mask, pairs, high, modulus, even, odd]
+    and                          ; [low, high, modulus, even, odd]
+    add                          ; [fours, modulus, even, odd]
+    mod                          ; [sum, even, odd]
+    push SUM                     ; [SUM, sum, even, odd]
+    xor                          ; [wrong, even, odd]
+    jumpi @BadSum                ; [even, odd]
+}
+
+;;; LADDER + RUNG * digit in each byte. The largest entry, 199, fits without a carry.
+#define %Entries {               ; [digits]
+    push RUNG                    ; [RUNG, digits]
+    mul                          ; [offsets]
+    push LADDER * EVERY8         ; [starts, offsets]
+    add                          ; [entries]
+}
+
+;;; The parent at height h. The node of index u is on the right if u is odd. The left child must be stored
+;;; first since its last 12 bytes fall on the right child. q points to the first sibling.
+#define %Level(h) {              ; [node, u, base, q]
+    dup4                         ; [q, node, u, base, q]
+    push ($h - 1) * N            ; [offset, q, node, u, base, q]
+    add                          ; [at, node, u, base, q]
+    calldataload                 ; [sibling, node, u, base, q]
+    dup3                         ; [u, sibling, node, u, base, q]
+    push 1                       ; [1, u, sibling, node, u, base, q]
+    and                          ; [odd, sibling, node, u, base, q]
+    jumpi @odd                   ; [sibling, node, u, base, q]
+    swap1                        ; [node, sibling, u, base, q]
+odd:                             ; [left, right, u, base, q]
+    push LEFT                    ; [LEFT, left, right, u, base, q]
+    mstore                       ; [right, u, base, q]
+    push RIGHT                   ; [RIGHT, right, u, base, q]
+    mstore                       ; [u, base, q]
+    push 1                       ; [1, u, base, q]
+    shr                          ; [u, base, q]
+    dup1                         ; [u, u, base, q]
+    push $h << 32                ; [height, u, u, base, q]
+    or                           ; [words, u, base, q]
+    dup3                         ; [base, words, u, base, q]
+    or                           ; [address, u, base, q]
+    push ADRS                    ; [ADRS, address, u, base, q]
+    mstore                       ; [u, base, q]
+    push RIGHT + N               ; [82, u, base, q]
+    push 0                       ; [0, 82, u, base, q]
+    keccak256                    ; [node, u, base, q]
+}
+
+#define %Five(h) {               ; [node, u, base, q]
+    %Level($h + 1)
+    %Level($h + 2)
+    %Level($h + 3)
+    %Level($h + 4)
+    %Level($h + 5)
+}
+
+;;; A layer. Split off the low h bits of index as the leaf. The address of a tree node has key pair zero,
+;;; those of the encoding, chains and one-time public key have the leaf as key pair.
+#define %Layer(l, h, at) {       ; [node, index, seed]
+    push LEFT                    ; [LEFT, node, index, seed]
+    mstore                       ; [index, seed]
+    push $at                     ; [at, index, seed]
+    calldataload                 ; [counter, index, seed]
+    push RIGHT                   ; [RIGHT, counter, index, seed]
+    mstore                       ; [index, seed]
+    dup1                         ; [index, index, seed]
+    push $h                      ; [h, index, index, seed]
+    shr                          ; [tree, index, seed]
+    swap1                        ; [index, tree, seed]
+    push (1 << $h) - 1           ; [mask, index, tree, seed]
+    and                          ; [leaf, tree, seed]
+    push $at + WOTS              ; [q, leaf, tree, seed]
+    swap1                        ; [leaf, q, tree, seed]
+    dup3                         ; [tree, leaf, q, tree, seed]
+    push 104                     ; [104, tree, leaf, q, tree, seed]
+    shl                          ; [tw, leaf, q, tree, seed]
+    push $l << 168               ; [lw, tw, leaf, q, tree, seed]
+    or                           ; [place, leaf, q, tree, seed]
+    dup5                         ; [seed, place, leaf, q, tree, seed]
+    or                           ; [place, leaf, q, tree, seed]
+    dup1                         ; [place, place, leaf, q, tree, seed]
+    push 2 << TYPE               ; [TREE, place, place, leaf, q, tree, seed]
+    or                           ; [base, place, leaf, q, tree, seed]
+    swap2                        ; [leaf, place, base, q, tree, seed]
+    swap1                        ; [place, leaf, base, q, tree, seed]
+    dup2                         ; [leaf, place, leaf, base, q, tree, seed]
+    push 64                      ; [64, leaf, place, leaf, base, q, tree, seed]
+    shl                          ; [kp, place, leaf, base, q, tree, seed]
+    or                           ; [chain, leaf, base, q, tree, seed]
+    dup1                         ; [chain, chain, leaf, base, q, tree, seed]
+    push ADRS                    ; [ADRS, chain, chain, leaf, base, q, tree, seed]
+    mstore                       ; [chain, leaf, base, q, tree, seed]
+    push 1 << TYPE               ; [WOTS_PK, chain, leaf, base, q, tree, seed]
+    or                           ; [key, leaf, base, q, tree, seed]
+    push T + ADRS                ; [out, key, leaf, base, q, tree, seed]
+    mstore                       ; [leaf, base, q, tree, seed]
+    push @path                   ; [path, leaf, base, q, tree, seed]
+    push $at + 4                 ; [values, path, leaf, base, q, tree, seed]
+    jump @Chains                 ; [values, path, leaf, base, q, tree, seed]
+path:                            ; [node, leaf, base, q, tree, seed]
+    %Five(0)
+}
+
+#define %Finish {                ; [node, 0, base, q, tree, seed]
+    swap3                        ; [q, 0, base, node, tree, seed]
+    pop                          ; [0, base, node, tree, seed]
+    pop                          ; [base, node, tree, seed]
+    pop                          ; [node, tree, seed]
+}
+
+    jump @Start                  ; []
+0x0004:
+    %Step(0)
+    %Step(1)
+    %Step(2)
+    %Step(3)
+    %Step(4)
+    %Step(5)
+    %Step(6)
+    %Step(7)
+    %Step(8)
+    %Step(9)
+    %Step(10)
+    %Step(11)
+    %Step(12)
+    %Step(13)
+    %Step(14)
+0x00c7:
+    jumpdest                     ; [end, back]
+    swap1                        ; [back, end]
+    jump                         ; [end]
+
+Chains:                          ; [q, path, leaf, base, siblings, tree, seed]
+    %RunChains
+
+#define %RunChains {             ; [q, path]
+    push 7                       ; [ENCODING, q, path]
+    push 29                      ; [type byte, ENCODING, q, path]
+    mstore8                      ; [q, path]
+    push RIGHT + 4               ; [66, q, path]
+    push 0                       ; [0, 66, q, path]
+    keccak256                    ; [digest, q, path]
+    push 96                      ; [96, digest, q, path]
+    shr                          ; [code, q, path]
+    dup1                         ; [code, code, q, path]
+    push 15 * EVERY8             ; [mask, code, code, q, path]
+    and                          ; [odd, code, q, path]
+    swap1                        ; [code, odd, q, path]
+    push 4                       ; [4, code, odd, q, path]
+    shr                          ; [shifted, odd, q, path]
+    push 15 * EVERY8             ; [mask, shifted, odd, q, path]
+    and                          ; [even, odd, q, path]
+    %CheckSum
+    swap1                        ; [odd, even, q, path]
+    %Entries
+    swap1                        ; [even, odd, q, path]
+    %Entries
+    push 0                       ; [CHAIN, even, odd, q, path]
+    push 29                      ; [type byte, CHAIN, even, odd, q, path]
+    mstore8                      ; [even, odd, q, path]
+    %Chain(0)
+    %Chain(1)
+    %Chain(2)
+    %Chain(3)
+    %Chain(4)
+    %Chain(5)
+    %Chain(6)
+    %Chain(7)
+    %Chain(8)
+    %Chain(9)
+    %Chain(10)
+    %Chain(11)
+    %Chain(12)
+    %Chain(13)
+    %Chain(14)
+    %Chain(15)
+    %Chain(16)
+    %Chain(17)
+    %Chain(18)
+    %Chain(19)
+    %Chain(20)
+    %Chain(21)
+    %Chain(22)
+    %Chain(23)
+    %Chain(24)
+    %Chain(25)
+    %Chain(26)
+    %Chain(27)
+    %Chain(28)
+    %Chain(29)
+    %Chain(30)
+    %Chain(31)
+    %Chain(32)
+    %Chain(33)
+    %Chain(34)
+    %Chain(35)
+    %Chain(36)
+    %Chain(37)
+    %Chain(38)
+    %Chain(39)
+    pop                          ; [odd, q, path]
+    pop                          ; [q, path]
+    pop                          ; [path]
+    push LEFT + CHAINS*N         ; [842, path]
+    push T                       ; [T, 842, path]
+    keccak256                    ; [node, path]
+    swap1                        ; [path, node]
+    jump                         ; [node]
+BadSum:                          ; [even, odd, q, path]
+    push 0                       ; [0, even, odd, q, path]
+    push 0                       ; [0, 0, even, odd, q, path]
+    mstore                       ; [even, odd, q, path]
+    push 32                      ; [32, even, odd, q, path]
+    push 0                       ; [0, 32, even, odd, q, path]
+    revert                       ; [even, odd, q, path]
+}
+
+Start:                           ; []
+    callvalue                    ; [value]
+    jumpi @Reject                ; []
+    push HEAD                    ; [HEAD]
+    calldatasize                 ; [size, HEAD]
+    lt                           ; [short]
+    jumpi @Reject                ; []
+
+    ;; H_msg = Keccak-256(R || P || root || 0x0012 || "leanSPHINCS:160-v1" || msg)
+    push 2 * N                   ; [40]
+    calldataload                 ; [R]
+    push 0                       ; [0, R]
+    mstore                       ; []
+    push 2 * N                   ; [40]
+    push 0                       ; [0, 40]
+    push N                       ; [20, 0, 40]
+    calldatacopy                 ; []
+    push 0x00126c65616e535048494e43533a3136302d7631 << 96 ; [frame]
+    push 3 * N                   ; [60, frame]
+    mstore                       ; []
+    push HEAD                    ; [HEAD]
+    calldatasize                 ; [size, HEAD]
+    sub                          ; [len]
+    dup1                         ; [len, len]
+    push HEAD                    ; [HEAD, len, len]
+    push 80                      ; [80, HEAD, len, len]
+    calldatacopy                 ; [len]
+    push 80                      ; [80, len]
+    add                          ; [bytes]
+    push 0                       ; [0, bytes]
+    keccak256                    ; [d]
+
+    ;; P in both regions, its last ten bytes at the top of each address word.
+    push 0                       ; [0, d]
+    calldataload                 ; [P, d]
+    dup1                         ; [P, P, d]
+    push 0                       ; [0, P, P, d]
+    mstore                       ; [P, d]
+    dup1                         ; [P, P, d]
+    push T                       ; [T, P, P, d]
+    mstore                       ; [P, d]
+    push 80                      ; [80, P, d]
+    shl                          ; [tail, d]
+    push ((1 << 80) - 1) << 176  ; [mask, tail, d]
+    and                          ; [seed, d]
+    swap1                        ; [d, seed]
+
+    ;; The low 25 bits of bytes 22..25, then the low 5 of byte 26.
+    dup1                         ; [d, d, seed]
+    push 48                      ; [48, d, d, seed]
+    shr                          ; [high, d, seed]
+    push 0x1ffffff               ; [mask, high, d, seed]
+    and                          ; [tree, d, seed]
+    dup2                         ; [d, tree, d, seed]
+    push 26                      ; [26, d, tree, d, seed]
+    byte                         ; [b, tree, d, seed]
+    push 31                      ; [31, b, tree, d, seed]
+    and                          ; [leaf, tree, d, seed]
+    dup2                         ; [tree, leaf, tree, d, seed]
+    push 5                       ; [5, tree, leaf, tree, d, seed]
+    shl                          ; [high, leaf, tree, d, seed]
+    dup2                         ; [leaf, high, leaf, tree, d, seed]
+    or                           ; [index, leaf, tree, d, seed]
+    swap2                        ; [tree, leaf, index, d, seed]
+    push 104                     ; [104, tree, leaf, index, d, seed]
+    shl                          ; [tw, leaf, index, d, seed]
+    swap1                        ; [leaf, tw, index, d, seed]
+    push 64                      ; [64, leaf, tw, index, d, seed]
+    shl                          ; [kp, tw, index, d, seed]
+    or                           ; [place, index, d, seed]
+    dup4                         ; [seed, place, index, d, seed]
+    or                           ; [place, index, d, seed]
+    dup1                         ; [place, place, index, d, seed]
+    push 4 << TYPE               ; [FORS_ROOTS, place, place, index, d, seed]
+    or                           ; [key, place, index, d, seed]
+    push T + ADRS                ; [out, key, place, index, d, seed]
+    mstore                       ; [place, index, d, seed]
+    push 3 << TYPE               ; [FORS_TREE, place, index, d, seed]
+    or                           ; [base, index, d, seed]
+    push 0                       ; [i, base, index, d, seed]
+    swap1                        ; [base, i, index, d, seed]
+    push FORS + N                ; [q, base, i, index, d, seed]
+    swap1                        ; [base, q, i, index, d, seed]
+
+    ;; Tree i opens leaf i * 1024 + the next ten bits of d. Its root has index i.
+fors:                            ; [base, q, i, index, d, seed]
+    dup3                         ; [i, base, q, i, index, d, seed]
+    push A                       ; [A, i, base, q, i, index, d, seed]
+    shl                          ; [first, base, q, i, index, d, seed]
+    dup6                         ; [d, first, base, q, i, index, d, seed]
+    push 256 - A                 ; [shift, d, first, base, q, i, index, d, seed]
+    shr                          ; [local, first, base, q, i, index, d, seed]
+    or                           ; [u, base, q, i, index, d, seed]
+    dup2                         ; [base, u, base, q, i, index, d, seed]
+    dup2                         ; [u, base, u, base, q, i, index, d, seed]
+    or                           ; [address, u, base, q, i, index, d, seed]
+    push ADRS                    ; [ADRS, address, u, base, q, i, index, d, seed]
+    mstore                       ; [u, base, q, i, index, d, seed]
+    push N                       ; [N, u, base, q, i, index, d, seed]
+    dup4                         ; [q, N, u, base, q, i, index, d, seed]
+    sub                          ; [at, u, base, q, i, index, d, seed]
+    calldataload                 ; [secret, u, base, q, i, index, d, seed]
+    push LEFT                    ; [LEFT, secret, u, base, q, i, index, d, seed]
+    mstore                       ; [u, base, q, i, index, d, seed]
+    push RIGHT                   ; [62, u, base, q, i, index, d, seed]
+    push 0                       ; [0, 62, u, base, q, i, index, d, seed]
+    keccak256                    ; [node, u, base, q, i, index, d, seed]
+    %Five(0)
+    %Five(5)
+    swap1                        ; [u, node, base, q, i, index, d, seed]
+    push N                       ; [N, u, node, base, q, i, index, d, seed]
+    mul                          ; [offset, node, base, q, i, index, d, seed]
+    push TP                      ; [TP, offset, node, base, q, i, index, d, seed]
+    add                          ; [out, node, base, q, i, index, d, seed]
+    mstore                       ; [base, q, i, index, d, seed]
+    swap4                        ; [d, q, i, index, base, seed]
+    push A                       ; [A, d, q, i, index, base, seed]
+    shl                          ; [d, q, i, index, base, seed]
+    swap4                        ; [base, q, i, index, d, seed]
+    swap1                        ; [q, base, i, index, d, seed]
+    push OPENING                 ; [OPENING, q, base, i, index, d, seed]
+    add                          ; [q, base, i, index, d, seed]
+    swap1                        ; [base, q, i, index, d, seed]
+    swap2                        ; [i, q, base, index, d, seed]
+    push 1                       ; [1, i, q, base, index, d, seed]
+    add                          ; [i, q, base, index, d, seed]
+    swap2                        ; [base, q, i, index, d, seed]
+    dup3                         ; [i, base, q, i, index, d, seed]
+    push K                       ; [K, i, base, q, i, index, d, seed]
+    xor                          ; [more, base, q, i, index, d, seed]
+    jumpi @fors                  ; [base, q, i, index, d, seed]
+    pop                          ; [q, i, index, d, seed]
+    pop                          ; [i, index, d, seed]
+    pop                          ; [index, d, seed]
+    swap1                        ; [d, index, seed]
+    pop                          ; [index, seed]
+    push LEFT + K*N              ; [382, index, seed]
+    push T                       ; [T, 382, index, seed]
+    keccak256                    ; [node, index, seed]
+
+    ;; The bottom two trees have five levels each. The top one takes all twenty bits left in index.
+    %Layer(0, 5, HT)
+    %Finish
+    %Layer(1, 5, HT + WOTS + 5*N)
+    %Finish
+    %Layer(2, 20, HT + 2*(WOTS + 5*N))
+    %Five(5)
+    %Five(10)
+    %Five(15)
+    %Finish
+    swap2                        ; [seed, tree, node]
+    pop                          ; [tree, node]
+    pop                          ; [node]
+    push N                       ; [N, node]
+    calldataload                 ; [root, node]
+    xor                          ; [difference]
+    push 96                      ; [96, difference]
+    shr                          ; [different]
+    jumpi @Reject                ; []
+    push 1                       ; [1]
+    push 0                       ; [0, 1]
+    mstore                       ; []
+    push 32                      ; [32]
+    push 0                       ; [0, 32]
+    return                       ; []
+
+Reject:
+    push 0                       ; [0]
+    push 0                       ; [0, 0]
+    mstore                       ; []
+    push 32                      ; [32]
+    push 0                       ; [0, 32]
+    revert                       ; []
